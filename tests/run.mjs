@@ -406,5 +406,24 @@ await scenario('Ledger shows an estimate actual as confirmed with the actual amo
   check('an entered estimate actual shows as Confirmed, actual with the amount, not Not gone yet', !!it && it[1].status === 'actual' && !!r && /Confirmed/.test(r[1]) && Math.abs(Math.abs(r[2]) - 181.14) < 0.005, JSON.stringify(r));
 });
 
+await scenario('Month-end: ISAs quarterly and pensions half-yearly are hidden otherwise; mortgage always shown', '2026-10-31T12:00:00', async ({ page, go }) => {
+  const me = async () => { await go('me'); await page.evaluate(() => document.querySelectorAll('details').forEach(d => d.open = true)); await page.waitForTimeout(300); return [await page.locator('[data-memort]').count(), await page.locator('[data-meisa]').count(), await page.locator('[data-mepen]').count()]; };
+  await page.evaluate(() => { const m = JSON.parse(localStorage.getItem('__mock')); m.v2meta.opening.setup = false; m.v2meta.opening.pensionsAt = '2026-10-17'; delete m.v2meta.opening.isasAt; localStorage.setItem('__mock', JSON.stringify(m)); });
+  await page.reload(); await page.waitForTimeout(800);
+  let [mort, isa, pen] = await me();
+  check('recently recorded: mortgage shown, ISAs and pensions hidden', mort === 1 && isa === 0 && pen === 0, JSON.stringify([mort, isa, pen]));
+  await page.evaluate(() => { const m = JSON.parse(localStorage.getItem('__mock')); m.v2meta.opening.pensionsAt = '2026-04-01'; localStorage.setItem('__mock', JSON.stringify(m)); });
+  await page.reload(); await page.waitForTimeout(800);
+  [mort, isa, pen] = await me();
+  check('overdue: ISAs and pensions both come back, and mortgage stays', mort === 1 && isa >= 1 && pen >= 1, JSON.stringify([mort, isa, pen]));
+});
+
+await scenario('Manual regular payments get a Pay action ahead of time', '2026-12-01T10:00:00', async ({ page, store }) => {
+  await page.evaluate(() => { const m = JSON.parse(localStorage.getItem('__mock')); m.plan_items['p-test-loan'] = { name: 'Test annual loan', kind: 'out', account: 'Hersh Debit', amount: 6310, start: '2026-10', end: '', freq: 'annual', day: null, basis: 'estimate', months: [1], status: 'confirmed', series: 'p-test-loan', note: '', manual: true, createdAt: { seconds: 5 } }; localStorage.setItem('__mock', JSON.stringify(m)); });
+  await page.reload(); await page.waitForTimeout(1200);
+  const a = (await store()).actions['nm-pay-p-test-loan-2027-01'];
+  check('a Pay action exists for the January payment, a month ahead of the close', !!a && /^Pay Test annual loan/.test(a.text) && a.dueDate.startsWith('2027-01') && a.status === 'todo', JSON.stringify(a));
+});
+
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
 process.exit(failures ? 1 : 0);
