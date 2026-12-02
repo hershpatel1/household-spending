@@ -896,7 +896,9 @@ const nextVersion=(p,mk)=>seriesOf(p).find(x=>x.id!==p.id&&x.start&&x.start>mk)|
 async function changePlan(p,from,changes,asNew){
   // effective-dated change: change the version that applies in "from"; if it started earlier, end it the month before and start a new one
   const t=versionAt(p,from)||p,series=t.series||t.id;
-  if(!asNew&&(!t.start||from<=t.start)){await updateDoc(doc(db,"plan_items",t.id),{...changes,updatedAt:serverTimestamp()});return;}
+  if(!asNew&&(!t.start||from<=t.start)){ // a From month before the line starts brings its start forward (for example a payment made in advance), provided this is the first version of the series
+    const first=t.start&&from<t.start&&!PLAN.some(x=>(x.series||x.id)===series&&x.id!==t.id&&x.start&&x.start<t.start);
+    await updateDoc(doc(db,"plan_items",t.id),{...changes,...(first?{start:from}:{}),updatedAt:serverTimestamp()});return;}
   const b=writeBatch(db);const{ id,createdAt,updatedAt,...rest}=t;
   b.update(doc(db,"plan_items",t.id),{end:addMonths(from,-1),updatedAt:serverTimestamp()});
   b.set(doc(collection(db,"plan_items")),{...rest,...changes,series:asNew?(changes.series||series):series,start:from,end:t.end&&t.end>=from?t.end:"",createdAt:serverTimestamp()});
