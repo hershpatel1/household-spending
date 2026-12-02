@@ -267,6 +267,12 @@ const todayISO=()=>isoOf(new Date());
 const mkOf=iso=>iso.slice(0,7), curMK=()=>todayISO().slice(0,7);
 const addMonths=(mk,n)=>{let[y,m]=mk.split("-").map(Number);m+=n;while(m>12){m-=12;y++;}while(m<1){m+=12;y--;}return`${y}-${pad(m)}`;};
 const addDays=(iso,n)=>{const[y,m,d]=iso.split("-").map(Number);return isoOf(new Date(y,m-1,d+n));};
+const PEN_MONTHS=[4,10],ISA_MONTHS=[1,4,7,10]; // pensions every half year, ISAs every quarter, on the same grid
+function balancesDue(mid,lastAt,grid){ // due once the latest grid month up to this close has passed without an update; stays due until recorded, hidden otherwise
+  if(!lastAt)return true;const y=+mid.slice(0,4),m=+mid.slice(5),ms=grid.filter(g=>g<=m);
+  const prev=ms.length?`${y}-${String(Math.max(...ms)).padStart(2,"0")}`:`${y-1}-${String(Math.max(...grid)).padStart(2,"0")}`;
+  return String(lastAt).slice(0,7)<prev;
+}
 const daysBetween=(a,b)=>Math.round((new Date(b)-new Date(a))/864e5);
 const fyStart=mk=>{const[y,m]=mk.split("-").map(Number);return`${m>=4?y:y-1}-04`;};
 const fyLabel=k=>{const y=+k.slice(0,4);return`${y}/${String(y+1).slice(2)}`;};
@@ -511,8 +517,8 @@ function lastClose(beforeId){const l=closedList().filter(m=>!beforeId||m.id<befo
 const pendingOf=(src,acc)=>Object.values(src||{}).filter(p=>p&&p.account===acc&&Number(p.amount)).reduce((s,p)=>s+(p.dir==="in"?1:-1)*Number(p.amount),0);
 function openingFor(mid){
   const lc=lastClose(mid);
-  if(lc)return{pending:lc.pending||{},date:lc.runDate,balances:lc.balances||{},mortgage:lc.mortgage?.close,isas:lc.isas||{},pensions:lc.pensions||OPENING?.pensions||{},pensionsAt:lc.pensionsAt||OPENING?.pensionsAt};
-  const o=OPENING||SEED_OPENING;return{pending:o.pending||{},date:o.asAt,balances:o.balances,mortgage:o.mortgage,isas:o.isas,pensions:o.pensions||{},pensionsAt:o.pensionsAt};
+  if(lc)return{pending:lc.pending||{},date:lc.runDate,balances:lc.balances||{},mortgage:lc.mortgage?.close,isas:lc.isas||{},pensions:lc.pensions||OPENING?.pensions||{},pensionsAt:lc.pensionsAt||OPENING?.pensionsAt,isasAt:lc.isasAt||OPENING?.isasAt};
+  const o=OPENING||SEED_OPENING;return{pending:o.pending||{},date:o.asAt,balances:o.balances,mortgage:o.mortgage,isas:o.isas,pensions:o.pensions||{},pensionsAt:o.pensionsAt,isasAt:o.isasAt};
 }
 function currentMEId(){ // the month being closed: the first month after the last close (or the opening month)
   const lc=lastClose(); const base=lc?addMonths(lc.id,1):mkOf((OPENING||SEED_OPENING).asAt);
@@ -544,7 +550,7 @@ function computeME(mid){
   const mClose=m.mortgage?.close!=null&&m.mortgage.close!==""?Number(m.mortgage.close):null;
   const mortgage={open:mOpen,pay:r2(mPay),over:r2(mOver),close:mClose,change:mClose!=null?r2(mClose-mOpen):null,interest:mClose!=null?r2(mClose-mOpen+mPay+mOver):null};
   const isas=ISAS.map(k=>{const contrib=occ.filter(o=>o.p.to===k).reduce((s,o)=>s+amtOf(o),0)-occ.filter(o=>o.p.account===k).reduce((s,o)=>s+amtOf(o),0)+txs.filter(t=>t.toAccount===k).reduce((s,t)=>s+t.value,0)-txs.filter(t=>t.account===k).reduce((s,t)=>s+t.value,0);const open=Number(op.isas?.[k])||0;const close=m.isas&&m.isas[k]!=null&&m.isas[k]!==""?Number(m.isas[k]):null;return{k,open,contrib:r2(contrib),close,growth:close!=null?r2(close-open-contrib):null};});
-  const pensionDue=!op.pensionsAt||daysBetween(op.pensionsAt,runDate)>=182;
+  const pensionDue=balancesDue(mid,op.pensionsAt,PEN_MONTHS),isaDue=balancesDue(mid,op.isasAt||op.pensionsAt,ISA_MONTHS);
   const unresolved=occ.filter(o=>!resolved(o));
   const bal=m.balances||{};
   const flags=[];
@@ -559,7 +565,8 @@ function computeME(mid){
   const rail=occ.find(o=>o.p.id.startsWith("p-h-rail")||o.p.name==="Rail"||o.p.name==="Commuting");
   if(rail&&loggedAmt(rail.p,rail.mk)>327)flags.push({t:`Commuting ${money(loggedAmt(rail.p,rail.mk))} is above £327.`});
   if(pensionDue&&!m.pensionsUpdated)flags.push({t:"Pension balances are due (every 6 months)."});
-  return{m,op,runDate,occ,items,amtOf,resolved,txs,units,mortgage,isas,pensionDue,unresolved,flags,float:fl,blockers:flags.filter(f=>f.bad).length};
+  if(isaDue&&!Object.values(m.isas||{}).some(x=>x!=null))flags.push({t:"ISA balances are due (every quarter)."});
+  return{m,op,runDate,occ,items,amtOf,resolved,txs,units,mortgage,isas,pensionDue,isaDue,unresolved,flags,float:fl,blockers:flags.filter(f=>f.bad).length};
 }
 
 /* ================= HOME ================= */
@@ -902,7 +909,7 @@ async function undoChange(p,n){ // remove a scheduled change and let the earlier
 let setupEnsured=false;
 async function ensureSetupActions(){ // a "set up this direct debit / standing order" action for every future regular payment, created as soon as it is in the plan (due before its first payment); never recreated once done or skipped
   if(setupEnsured||!LOADED.has("plan_items")||!LOADED.has("actions"))return;setupEnsured=true;
-  try{const todo=nextMoves(curMK(),true).filter(x=>!ACTIONS.some(a=>a.id===x.id));if(!todo.length)return;
+  try{const pay=[0,1,2].flatMap(k=>nextMoves(addMonths(curMK(),k-1))).filter(x=>x.id.startsWith("nm-pay-")),seen=new Set(),todo=nextMoves(curMK(),true).concat(pay).filter(x=>!ACTIONS.some(a=>a.id===x.id)&&!seen.has(x.id)&&seen.add(x.id));if(!todo.length)return;
     const b=writeBatch(db);todo.forEach(x=>b.set(doc(db,"actions",x.id),{text:x.text,dueDate:x.dueDate,owner:"Hersh",amount:x.amount||null,reason:"Set up before the first payment",status:"todo",source:"next-month",createdAt:serverTimestamp()}));
     await b.commit();logError("setupActions",`added ${todo.length} set-up action(s)`);}catch(err){logError("setupActions",err.message);}
 }
@@ -1107,7 +1114,15 @@ function forecast(fromOpening){
   return{rows,shares,start:st};
 }
 let FC_CACHE=null,FC_KEY="";
-function liveForecast(){const k=[TX.length,PLAN.length,PLANNED.length,RULES.length,Object.keys(ME).length,closedList().length,JSON.stringify(PLAN.map(p=>[p.amount,p.start,p.end])).length,todayISO()].join("|");if(k!==FC_KEY||!FC_CACHE){FC_CACHE=forecast(false);FC_KEY=k;}return FC_CACHE;}
+function fcSig(){ // a cheap checksum of everything the forecast reads, so an edit that keeps the same count or digit length (for example 2,000 to 3,300) still refreshes it
+  let h=0;const mix=v=>{h=(h*31+(Math.round(v)||0))|0;};
+  TX.forEach(t=>{mix(t.value*100);mix(t.date?t.date.charCodeAt(9)+t.date.charCodeAt(6)*7:0);mix((t.pot||"").length);mix((t.account||"").length);mix((t.toAccount||"").length);});
+  PLAN.forEach(p=>{mix(p.amount*100);mix((p.start||"").charCodeAt(6)*13+(p.start||"").charCodeAt(5));mix((p.end||"").length?(p.end.charCodeAt(6)*17+p.end.charCodeAt(5)):0);mix(p.day==null?0:(+p.day||0));mix((p.months||[]).length);mix((p.status||"").length);mix((p.to||"").length);mix((p.account||"").length);});
+  PLANNED.forEach(x=>{mix(x.amount*100);mix((x.status||"").length);});RULES.forEach(r=>mix((r.amount||0)*100));
+  Object.values(ME).forEach(m=>{Object.values(m.items||{}).forEach(it=>{mix(it?(it.amount||0)*100:0);mix(it&&it.status?it.status.length:0);});mix(m.balances?Object.keys(m.balances).length:0);});
+  return h;
+}
+function liveForecast(){const k=[TX.length,PLAN.length,PLANNED.length,RULES.length,Object.keys(ME).length,closedList().length,fcSig(),todayISO()].join("|");if(k!==FC_KEY||!FC_CACHE){FC_CACHE=forecast(false);FC_KEY=k;}return FC_CACHE;}
 let baselineFailed=false;
 async function ensureBaseline(){
   if(baselineFailed)return; // the 17 October plan, saved once so progress is measured against what was agreed
@@ -1126,13 +1141,20 @@ function recommendations(mid){
   const next=addMonths(mid,1),nr=rows.filter(r=>r.mk>=next).slice(0,15);
   // 1. surplus above the floor at the lowest point of the next 15 months
   const low=nr.reduce((a,r)=>r.float<a.float?r:a,nr[0]||rows[0]);const spare=Math.floor(((low?.float||0)-S.floor)/100)*100;
-  if(spare>=1000){
-    const ty=taxYearOf(next),isaLeft=Math.max(0,40000-PLAN.filter(p=>ISAS.slice(0,2).includes(p.to)).reduce((s,p)=>{let t=0;for(let m=ty;m<=addMonths(ty,11);m=addMonths(m,1))if(planDue(p,m))t+=Number(p.amount);return s+t;},0));
+  const ty=taxYearOf(next);
+  if(spare>=1000||ty<"2027-04"){ // (while this tax year's ISA allowance is used, the overpayment top-up is worked out separately, below)
+    const isaLeft=Math.max(0,40000-PLAN.filter(p=>ISAS.slice(0,2).includes(p.to)).reduce((s,p)=>{let t=0;for(let m=ty;m<=addMonths(ty,11);m=addMonths(m,1))if(planDue(p,m))t+=Number(p.amount);return s+t;},0));
     const usable=ty>="2027-04"?isaLeft:0; // 2026/27 allowances are used
     const from=low.hersh-S.personTarget>=low.sonali-S.personTarget?"Hersh Debit":"Sonali Debit";
     if(usable>=1000){const v=Math.min(spare,usable);out.push({kind:"isa",text:`Spare cash: put ${money0(v)} into the S&S ISA`,why:`Lowest forecast float is ${money0(low.float)} in ${shortMonth(low.mk)}; ${money0(spare)} sits above the £10,000 floor. ISA first while allowance is left (${money0(usable)}).`,amount:v,from,to:from.startsWith("Sonali")?"Sonali S&S ISA":"Hersh S&S ISA",mk:next});}
-    else{const my=+next.slice(5)>=8?next.slice(0,4)+"-08":(+next.slice(0,4)-1)+"-08",limit=Math.floor(Number(startState().mort)*0.10),done=PLAN.filter(p=>p.to==="Mortgage").reduce((s,p)=>{let t=0;for(let m=my;m<=addMonths(my,11);m=addMonths(m,1))if(planDue(p,m))t+=Number(p.amount);return s+t;},0),room=Math.max(0,limit-done),v=Math.min(spare,room);
-      if(v>=1000)out.push({kind:"overpay",text:`Spare cash: overpay the mortgage by ${money0(v)}`,why:`Lowest forecast float is ${money0(low.float)} in ${shortMonth(low.mk)}; ${money0(spare)} sits above the £10,000 floor. ISA allowance is fully planned, so it goes to the mortgage (room this mortgage year ${money0(room)}).`,amount:v,from,to:"Mortgage",mk:next});}
+    else{ // top-up in ONE lump in April, after the tax year end: the regular overpayments are already in the forecast, so what is left above the floor from April on is the top-up
+      const apr=addMonths(ty,12),ra=rows.filter(r=>r.mk>=apr).slice(0,15);
+      if(ra.length){const lowA=ra.reduce((x,r)=>r.float<x.float?r:x,ra[0]),spareA=Math.floor((lowA.float-S.floor)/100)*100,
+        my=+apr.slice(5)>=8?apr.slice(0,4)+"-08":(+apr.slice(0,4)-1)+"-08",limit=Math.floor(Number(startState().mort)*0.10),
+        regular=PLAN.filter(p=>p.to==="Mortgage").reduce((t,p)=>{let n=0;for(let m=my;m<=addMonths(my,11);m=addMonths(m,1))if(planDue(p,m))n+=Number(p.amount);return t+n;},0),
+        room=Math.max(0,limit-regular),v=Math.min(spareA,room),ex=PLAN.find(p=>p.to==="Mortgage"&&p.freq==="oneoff"&&p.start===apr&&p.kind==="transfer");
+        if(v>=1000)out.push({kind:"overpay",upId:ex?.id,upTo:ex?r2(Number(ex.amount)+v):null,text:ex?`Raise the ${shortMonth(apr)} overpayment by ${money0(v)}, to ${money0(Number(ex.amount)+v)}`:`Top-up: overpay the mortgage by ${money0(v)} in ${shortMonth(apr)}, after the tax year end`,why:`The overpayments already planned (${money0(regular)} this mortgage year) are in the forecast. After them the lowest float from ${shortMonth(apr)} is ${money0(lowA.float)} in ${shortMonth(lowA.mk)}, so ${money0(spareA)} sits above the £10,000 floor. Room under the 10% limit this mortgage year: ${money0(room)}.`,amount:v,from,to:"Mortgage",mk:apr});}
+    }
   }
   // 2. rebalance between Hersh and Sonali, checked every few months
   if(S.rebalanceMonths.includes(+mid.slice(5))){const r3=rows.filter(r=>r.mk>=next).slice(0,3);if(r3.length){
@@ -1142,6 +1164,7 @@ function recommendations(mid){
   return out;
 }
 async function addRecToPlan(r){
+  if(r.upId){await updateDoc(doc(db,"plan_items",r.upId),{amount:r.upTo,updatedAt:serverTimestamp()});setStatus("April overpayment raised to "+money0(r.upTo)+". The forecast now includes it.");return;}
   const nm=r.kind==="isa"?"One-off S&S ISA top-up":r.kind==="overpay"?"One-off mortgage overpayment":"Rebalance transfer";
   const dup=PLAN.filter(p=>p.freq==="oneoff"&&p.name===nm&&p.start>=curMK()&&(!p.end||p.end>=p.start));
   if(dup.length&&!confirm(`You already have ${dup.length===1?"a "+nm.toLowerCase():dup.length+" of these"} planned (${dup.map(p=>money0(p.amount)+" in "+shortMonth(p.start)).join(", ")}). Add another ${money0(r.amount)}?`))return;
@@ -1216,7 +1239,7 @@ function renderPlanForecast(){
      `${ch.length?`<div class="eyebrow">Changes since the plan was saved</div>${ch.map(c=>`<div class="li"><div><div class="t" style="font-weight:400;">${c.t}</div><div class="d">${c.d}</div></div></div>`).join("")}`:`<div class="note">Nothing in Plan has been added or changed since the plan was saved.</div>`}
       <div class="actions-row"><button class="btn ghost sm" id="resavePlan">Re-save the plan from today's Plan</button></div><div class="note small">Only when you deliberately re-plan, for example at the April review. The old version is kept.</div>
       ${gaps.length?`<div class="eyebrow" style="margin-top:12px;">Where the float moves away from the plan</div><div class="calc">${gaps.slice(0,12).map(x=>`<span>${monthLabel(x.mk)}</span><span class="num">${money(x.step,true)} (gap ${money(x.g,true)})</span>`).join("")}</div>`:""}`);})()}
-  ${recs.length?fold("fc-recs","Recommended moves",`${recs.length} from the forecast`,`<span class="chip warn">${recs.length}</span>`,true,recs.map((r,i)=>`<div class="li"><div style="min-width:0;"><div class="t">${esc(r.text)}</div><div class="d">${esc(r.why)}</div><div class="row-btns"><button class="btn sm" data-rec="${i}">Add to Plan for ${shortMonth(r.mk)}</button></div></div></div>`).join("")):""}
+  ${recs.length?fold("fc-recs","Recommended moves",`${recs.length} from the forecast`,`<span class="chip warn">${recs.length}</span>`,true,recs.map((r,i)=>`<div class="li"><div style="min-width:0;"><div class="t">${esc(r.text)}</div><div class="d">${esc(r.why)}</div><div class="row-btns"><button class="btn sm" data-rec="${i}">${r.upId?"Raise it in Plan":"Add to Plan for "+shortMonth(r.mk)}</button></div></div></div>`).join("")):""}
   ${fold("fc-float","Float",`Lowest ${money0(low.float)} in ${shortMonth(low.mk)}`,low.float<S.floor?`<span class="chip warn">Below floor</span>`:`<span class="chip ok">Above floor</span>`,true,lineChart([{name:"Forecast",vals:rows.map(r=>r.float),color:"#1D3461"},{name:"Plan",vals:pl("float"),color:"#6B7280",dash:"5 4",w:1.5},{name:"Joint",vals:rows.map(r=>r.joint),color:"#8FA3C8",w:1.5}],lab,{floor:S.floor,label:"Float forecast",id:"float"}))}
   ${fold("fc-nw","Net liquid position, mortgage and pensions",`Mortgage ${money0(end.mort)} left in Jul 2030`,"",false,lineChart([{name:"Net liquid position",vals:rows.map(r=>r.nw),color:"#1D3461"},{name:"Plan",vals:pl("nw"),color:"#6B7280",dash:"5 4",w:1.5}],lab,{label:"Net liquid position",id:"nlp"})+lineChart([{name:"Mortgage",vals:rows.map(r=>r.mort),color:"#7A5300"},{name:"Plan",vals:pl("mort"),color:"#6B7280",dash:"5 4",w:1.5}],lab,{label:"Mortgage"})+lineChart([{name:"Pensions (tracked, not in net liquid position)",vals:rows.map(r=>r.penTot),color:"#2B4C80"},{name:"Plan",vals:pl("penTot"),color:"#6B7280",dash:"5 4",w:1.5}],lab,{label:"Pensions"}))}
   ${fold("fc-pots","Every pot, each April and July","Snapshots from the forecast","",false,(()=>{const pick=rows.filter(r=>/-(04|07)$/.test(r.mk)||r===rows[0]);const cols=[["Float","float"],["Joint","joint"],...ISAS.map(k=>[k,"isa:"+k]),["Pensions","penTot"],["Mortgage","mort"],["Net liquid position","nw"]];
@@ -1371,10 +1394,10 @@ function renderME(){
   const fillBtn=`<div class="actions-row"><button class="btn ghost sm" id="meFillLedger">Fill balances from the ledger</button></div><div class="note small">These are the ledger's figures, not your bank's. Check them against your banking apps before you close, otherwise a tie-out only proves the ledger adds up.</div>`;
   const step3=fold(`me-${mid}-s3`,"3. Current accounts","Balances as the bank app shows them; each must be £0.00 out",uLeft?todo(uLeft+" to tie out"):ok(),firstStep===3,fillBtn+c.units.map(unit).join(""));
   // step 4: mortgage, ISAs, pensions (record only)
-  const step4=fold(`me-${mid}-s4`,`4. Mortgage, ISAs${c.pensionDue?" and pensions":""}`,"Record balances; growth and interest are worked out",
-    (c.mortgage.close!=null&&c.isas.every(i=>i.close!=null))?ok():info("Optional"),false,
+  const step4=fold(`me-${mid}-s4`,`4. Mortgage${c.isaDue?", ISAs":""}${c.pensionDue?" and pensions":""}`,"Record balances; growth and interest are worked out",
+    (c.mortgage.close!=null&&(!c.isaDue||c.isas.every(i=>i.close!=null)))?ok():info("Optional"),false,
     `<div class="li"><div style="min-width:0;flex:1;"><div class="t">Mortgage (Nationwide)</div><div class="d">Opening ${money(c.mortgage.open)}${c.mortgage.close!=null?` · down ${money(-c.mortgage.change)} · interest implied ${money(c.mortgage.interest)}`:""}</div></div><div class="r"><input type="number" step="0.01" data-memort="close" value="${m.mortgage?.close??""}" placeholder="Balance" style="width:130px;"></div></div>
-    ${c.isas.map(i=>`<div class="li"><div style="min-width:0;flex:1;"><div class="t">${i.k}</div><div class="d">Opening ${money(i.open)} · in ${money(i.contrib,true)}${i.growth!=null?` · growth <b style="color:${i.growth<0?"var(--carmine-dark)":"var(--teal-dark)"}">${money(i.growth,true)}</b>`:""}</div></div><div class="r"><input type="number" step="0.01" data-meisa="${i.k}" value="${m.isas&&m.isas[i.k]!=null?m.isas[i.k]:""}" placeholder="Balance" style="width:130px;"></div></div>`).join("")}
+    ${(c.isaDue?c.isas:[]).map(i=>`<div class="li"><div style="min-width:0;flex:1;"><div class="t">${i.k}</div><div class="d">Opening ${money(i.open)} · in ${money(i.contrib,true)}${i.growth!=null?` · growth <b style="color:${i.growth<0?"var(--carmine-dark)":"var(--teal-dark)"}">${money(i.growth,true)}</b>`:""}</div></div><div class="r"><input type="number" step="0.01" data-meisa="${i.k}" value="${m.isas&&m.isas[i.k]!=null?m.isas[i.k]:""}" placeholder="Balance" style="width:130px;"></div></div>`).join("")}
     ${c.pensionDue?PENSIONS.map(k=>`<div class="li"><div><div class="t">${k}</div><div class="d">Last ${c.op.pensions?.[k]!=null?money(c.op.pensions[k]):"not set"}</div></div><div class="r"><input type="number" step="0.01" data-mepen="${k}" value="${m.pensions&&m.pensions[k]!=null?m.pensions[k]:""}" placeholder="Balance" style="width:130px;"></div></div>`).join(""):""}`);
   // step 5: budgets
   const tx=TX.filter(t=>t.monthKey===mid),fy=fyStart(mid),fyTx=TX.filter(t=>fyStart(t.monthKey)===fy&&t.monthKey<=mid);
@@ -1385,7 +1408,7 @@ function renderME(){
   const moves=nextMoves(mid), existing=ACTIONS.filter(a=>a.status==="todo"&&a.dueDate<=addMonths(mid,1)+"-31"&&!a.id.startsWith("nm-"));
   const recs=recommendations(mid);
   const step6=fold(`me-${mid}-s6`,"6. Next month's moves","What to set up, pay or stop; becomes actions when you close",(moves.length||recs.length)?info((moves.length+recs.length)+" new"):ok("None"),firstStep===6&&(moves.length+recs.length)>0,
-    (recs.length?`<div class="eyebrow" style="margin-top:4px;">Recommended from the forecast</div>`+recs.map((r,i)=>`<div class="li"><div style="min-width:0;"><div class="t">${esc(r.text)}</div><div class="d">${esc(r.why)}</div><div class="row-btns"><button class="btn sm" data-merec="${i}">Add to Plan for ${shortMonth(r.mk)}</button></div></div></div>`).join("")+`<div class="eyebrow" style="margin-top:12px;">From the plan</div>`:"")+(moves.length?moves.map(x=>`<div class="li"><div><div class="t">${esc(x.text)}</div><div class="d">By ${dateShort(x.dueDate)}</div></div>${x.amount?`<div class="r num">${money(x.amount)}</div>`:""}</div>`).join(""):`<div class="note">Nothing new to set up. Regular payments carry on as they are.</div>`)
+    (recs.length?`<div class="eyebrow" style="margin-top:4px;">Recommended from the forecast</div>`+recs.map((r,i)=>`<div class="li"><div style="min-width:0;"><div class="t">${esc(r.text)}</div><div class="d">${esc(r.why)}</div><div class="row-btns"><button class="btn sm" data-merec="${i}">${r.upId?"Raise it in Plan":"Add to Plan for "+shortMonth(r.mk)}</button></div></div></div>`).join("")+`<div class="eyebrow" style="margin-top:12px;">From the plan</div>`:"")+(moves.length?moves.map(x=>`<div class="li"><div><div class="t">${esc(x.text)}</div><div class="d">By ${dateShort(x.dueDate)}</div></div>${x.amount?`<div class="r num">${money(x.amount)}</div>`:""}</div>`).join(""):`<div class="note">Nothing new to set up. Regular payments carry on as they are.</div>`)
     +(existing.length?fold(`me-${mid}-s6x`,"Already on your actions",`${existing.length}`,"",false,existing.map(a=>`<div class="li"><div><div class="t">${esc(a.text)}</div><div class="d">${dateShort(a.dueDate)}</div></div></div>`).join(""),true):""));
   // close
   const notes=c.flags.filter(f=>!f.bad);
@@ -1442,7 +1465,7 @@ function wireME(mid,c){
       nextMoves(mid).forEach(x=>{if(!ACTIONS.some(a=>a.id===x.id))b.set(doc(db,"actions",x.id),{text:x.text,dueDate:x.dueDate,owner:"Hersh",amount:x.amount||null,reason:"Next month's moves",status:"todo",source:"next-month",createdAt:serverTimestamp()});});
       const pensions=c.pensionDue&&m.pensionsUpdated?{...c.op.pensions,...m.pensions}:c.op.pensions;
       const isas={};c.isas.forEach(i=>isas[i.k]=i.close!=null?i.close:r2(i.open+i.contrib));
-      b.set(doc(db,"month_ends",mid),{status:"closed",runDate:c.runDate,closedBy:who,closedAt:serverTimestamp(),mortgage:{close:c.mortgage.close??c.mortgage.open},isas,pensions,pensionsAt:c.pensionDue&&m.pensionsUpdated?c.runDate:c.op.pensionsAt,float:c.float==null?null:r2(c.float)},{merge:true});
+      b.set(doc(db,"month_ends",mid),{status:"closed",runDate:c.runDate,closedBy:who,closedAt:serverTimestamp(),mortgage:{close:c.mortgage.close??c.mortgage.open},isas,pensions,pensionsAt:c.pensionDue&&m.pensionsUpdated?c.runDate:c.op.pensionsAt,isasAt:c.isaDue&&Object.values(m.isas||{}).some(x=>x!=null)?c.runDate:(c.op.isasAt||c.op.pensionsAt||null),float:c.float==null?null:r2(c.float)},{merge:true});
       await b.commit();setStatus(`${monthLabel(mid)} closed`);go("home");}catch(err){fail(err);}
   });
   $("meReopen")?.addEventListener("click",async e=>{const id=e.target.dataset.mid;if(!confirm(`Reopen ${monthLabel(id)}? Later months stay as they are.`))return;try{await setDoc(doc(db,"month_ends",id),{status:"open"},{merge:true});}catch(err){fail(err);}});
