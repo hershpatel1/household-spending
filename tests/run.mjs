@@ -425,5 +425,17 @@ await scenario('Manual regular payments get a Pay action ahead of time', '2026-1
   check('a Pay action exists for the January payment, a month ahead of the close', !!a && /^Pay Test annual loan/.test(a.text) && a.dueDate.startsWith('2027-01') && a.status === 'todo', JSON.stringify(a));
 });
 
+await scenario('Change from an earlier month brings a not-yet-started payment forward', '2026-11-05T10:00:00', async ({ page, go, store }) => {
+  await go('plan'); await page.evaluate(() => document.querySelectorAll('details').forEach(d => d.open = true));
+  const s0 = await store(); const shown = await page.$$eval('[data-plan]', els => els.map(e => e.dataset.plan));
+  const fut = Object.entries(s0.plan_items).find(([id, p]) => shown.includes(id) && p.freq === 'monthly' && p.start >= '2027-01' && !p.end && p.kind === 'out');
+  if (!fut) { check('(no not-yet-started monthly line in the test data)', true); return; }
+  const [id, p] = fut; const [y, m] = p.start.split('-').map(Number); const earlier = m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`;
+  await page.click(`[data-plan="${id}"]`); await page.click(`[data-plan="${id}"] [data-pm=change]`); await page.waitForTimeout(100);
+  await page.fill('[data-pform=change] input[name=from]', earlier); await page.click('[data-pform=change] button[type=submit]'); await page.waitForTimeout(250);
+  const s = await store(); const n = Object.values(s.plan_items).filter(x => (x.series || x.id) === (p.series || id));
+  check('the line now starts a month earlier, with no extra version', n.length === 1 && n[0].start === earlier, JSON.stringify(n.map(x => [x.start, x.end])));
+});
+
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
 process.exit(failures ? 1 : 0);
