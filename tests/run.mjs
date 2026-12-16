@@ -437,5 +437,25 @@ await scenario('Change from an earlier month brings a not-yet-started payment fo
   check('the line now starts a month earlier, with no extra version', n.length === 1 && n[0].start === earlier, JSON.stringify(n.map(x => [x.start, x.end])));
 });
 
+await scenario('One-off edits, moving a start month, one line per one-off', '2026-12-16T10:00:00', async ({ page, go, store, openAll, reloadAt }) => {
+  const base = { account: 'Hersh Debit', kind: 'out', basis: 'fixed', months: [], status: 'confirmed', end: '', note: '', day: 26 };
+  await page.evaluate(b => { window.__store.plan_items.t1 = { ...b, series: 't1', name: 'Test one-off', amount: 100, freq: 'oneoff', start: '2026-12' };
+    window.__store.plan_items.t2 = { ...b, series: 't2', name: 'Test nursery', amount: 600, freq: 'monthly', start: '2026-12' };
+    window.__store.actions['nm-pay-t1-2026-12'] = { text: 'Pay Test one-off', dueDate: '2026-12-26', status: 'todo', owner: 'Hersh' };
+    window.__store.actions['nm-pay-gone-2026-12'] = { text: 'Pay Deleted thing', dueDate: '2026-12-26', status: 'todo', owner: 'Hersh' }; }, base);
+  await reloadAt('2026-12-16T10:00:00');
+  const home = await page.textContent('#v-home');
+  check('a one-off has one Pay line and deleted items leave none', home.split('Pay Test one-off').length === 2 && !home.includes('Pay Deleted thing'), 'duplicate or orphan line');
+  const open = async id => { await go('plan'); await openAll(); await page.click(`[data-plan="${id}"] >> nth=0`); await page.click(`[data-plan="${id}"] [data-pm=change] >> nth=0`); await page.waitForTimeout(100); };
+  await open('t1');
+  await page.fill('[data-pform=change] input[name=amount] >> nth=0', '150'); await page.click('[data-pform=change] button[type=submit] >> nth=0'); await page.waitForTimeout(300);
+  let s = await store(); let n = Object.values(s.plan_items).filter(x => x.series === 't1');
+  check('changing a one-off edits it, with no second copy', n.length === 1 && n[0].amount === 150 && n[0].start === '2026-12', JSON.stringify(n));
+  await reloadAt('2026-12-16T10:00:00'); await open('t2');
+  await page.fill('[data-pform=change] input[name=first] >> nth=0', '2027-01'); await page.click('[data-pform=change] button[type=submit] >> nth=0'); await page.waitForTimeout(300);
+  s = await store(); n = Object.values(s.plan_items).filter(x => x.series === 't2');
+  check('First paid in moves the start later, with no extra version', n.length === 1 && n[0].start === '2027-01', JSON.stringify(n));
+});
+
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
 process.exit(failures ? 1 : 0);
