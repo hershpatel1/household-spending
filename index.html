@@ -612,6 +612,19 @@ function openPotCard(fy){
   const mk=curMK(),fyTx=TX.filter(x=>fyStart(x.monthKey)===fy),spentFY=potSpend(fyTx,"householdInvestment"),spentM=potSpend(TX.filter(x=>x.monthKey===mk),"householdInvestment");
   const dr=fyDrill("householdInvestment",fy),sp=jointSpare();return`<div class="card pot"${drillAttr(dr)}><div class="name">Household Investment <span class="small muted" style="font-weight:400;">no limit, paid from Joint's spare cash</span>${drillHint(dr)}</div><div class="amt"><span class="spent">${money(spentFY)}</span><span class="of">spent in ${fyLabel(fy)}</span></div><div class="rem">${money(spentM)} this month${sp?` · <b>Spare cash ${money(sp.spare)}</b> <span class="muted">(Joint's lowest point in the next 12 months is ${money(sp.low)} in ${shortMonth(sp.mk)}, less a ${money(JOINT_BUFFER)} buffer)</span>`:""}</div></div>`;
 }
+// open actions, without repeats of a one-off row, leftovers from deleted items, or out-of-date wording
+function liveActions(){
+  const fresh=new Map(nextMoves(curMK(),true).map(x=>[x.id,x])),item=id=>PLAN.find(p=>p.id===id);
+  const lump=item("p-h-pension-lump"),lumpOpen=lump&&lump.status!=="paid";
+  return ACTIONS.filter(a=>a.status==="todo").filter(a=>{
+    if(a.id==="a-pension")return!lumpOpen;
+    if(a.id.startsWith("nm-pp-"))return false;
+    const pay=a.id.match(/^nm-pay-(.+)-\d{4}-\d{2}$/);
+    if(pay){const p=item(pay[1]);return!!p&&p.freq!=="oneoff";}
+    if(a.id.startsWith("nm-")){const p=item(a.id.replace(/^nm-(end-)?/,""));return!!p&&!(p.end&&p.start&&p.end<p.start);}
+    return true;
+  }).map(a=>{const f=fresh.get(a.id);return f?{...a,text:f.text,amount:f.amount||null,dueDate:f.dueDate}:a;});
+}
 function actionRow(a){
   const overdue=a.status==="todo"&&a.dueDate<todayISO();
   const chip=a.status==="done"?`<span class="chip ok">Done</span>`:a.status==="skipped"?`<span class="chip grey">Skipped</span>`:overdue?`<span class="chip warn">Overdue</span>`:`<span class="chip">${dateShort(a.dueDate)}</span>`;
@@ -623,10 +636,10 @@ function renderHome(){
   const mk=curMK(), t=todayISO();
   const mid=currentMEId(), lc=lastClose();
   const meDue=t>=addDays(addMonths(mid,1)+"-01",0);
-  const todo=ACTIONS.filter(a=>a.status==="todo").sort((a,b)=>a.dueDate.localeCompare(b.dueDate));
+  const todo=liveActions().sort((a,b)=>a.dueDate.localeCompare(b.dueDate));
   const shown=showAllActions?todo:todo.filter(a=>a.dueDate<=addDays(t,31));
   const horizon=showAllActions?"9999":addDays(t,31);
-  const oneoffs=PLAN.filter(p=>p.freq==="oneoff"&&p.status!=="paid"&&!(p.end&&p.end<p.start)).map(p=>({src:"plan",id:p.id,date:occDate(p,p.start),name:p.name,account:p.account,to:p.kind==="transfer"?p.to:"",amount:Number(p.amount)}))
+  const oneoffs=PLAN.filter(p=>p.freq==="oneoff"&&p.status!=="paid"&&!(p.end&&p.end<p.start)&&!["ticked","override","actual"].includes(ME[p.start]?.items?.[p.id+"@"+p.start]?.status)).map(p=>({src:"plan",id:p.id,date:occDate(p,p.start),name:p.name,account:p.account,to:p.kind==="transfer"?p.to:"",amount:Number(p.amount)}))
     .concat(PLANNED.filter(p=>p.status==="planned").map(p=>({src:"pp",id:p.id,date:p.date,name:p.description,account:p.account,to:"",amount:Number(p.amount),pot:p.pot}))).filter(x=>x.date<=horizon).sort((a,b)=>a.date.localeCompare(b.date));
   const oneoffRow=x=>`<div class="li"><div style="min-width:0;flex:1;"><div class="t">Pay ${esc(x.name)}</div><div class="d">${esc(x.account)}${x.to?" → "+esc(accLabel(x.to)):""}${x.pot?" · "+esc(potLabel(x.pot))+" budget":""} · one-off</div><div class="row-btns"><button class="btn sm" data-pay="${x.src}:${x.id}">Paid</button></div>${payOpen===x.src+":"+x.id?paySheet(x):""}</div><div class="r">${x.date<t?`<span class="chip warn">Overdue</span>`:`<span class="chip">${dateShort(x.date)}</span>`}<div class="num small" style="margin-top:4px;">${money(x.amount)}</div></div></div>`;
   const expRow=exportDue()?[{d:t,h:`<div class="li"><div style="min-width:0;flex:1;"><div class="t">Export a backup of everything</div><div class="d">Every 6 months${EXPORTS&&EXPORTS.lastAt?` · last ${dateShort(EXPORTS.lastAt.slice(0,10))}`:" · not done yet"}. Save the file somewhere safe; it is also what you give Claude for a financial review.</div><div class="row-btns"><button class="btn sm" data-export>Export now</button></div></div><div class="r"><span class="chip warn">Due</span></div></div>`}]:[];
@@ -826,7 +839,8 @@ let planSeg="pay",planOpen=null,planMode=null,adding=false;
 $$("#planSeg button").forEach(b=>b.addEventListener("click",()=>{planSeg=b.dataset.ps;$$("#planSeg button").forEach(x=>x.classList.toggle("on",x===b));planOpen=null;adding=false;renderPlan();}));
 function renderPlan(){({pay:renderPlanPay,budgets:renderPlanBudgets,oneoff:renderPlanOneoff,forecast:renderPlanForecast})[planSeg]();}
 function itemForm(p,mode){
-  const mkDef=mode==="add"?curMK():addMonths(curMK(),1);if(p&&mode==="change"){const n=versionAt(p,mkDef);if(n)p=n;}
+  const once=!!p&&p.freq==="oneoff",mkDef=mode==="add"?curMK():once?p.start:addMonths(curMK(),1);if(p&&mode==="change"&&!once){const n=versionAt(p,mkDef);if(n)p=n;}
+  const head=p&&mode==="change"&&!once?seriesOf(p)[0]:null,lk=lockedTo(),canMove=!!head&&!!head.start&&(!lk||head.start>mkOf(lk));
   const v=k=>esc(p?.[k]??"");
   const showWhen=mode!=="add";
   return`<form class="sheet form-grid" data-pform="${mode}" data-id="${p?.id||""}">
@@ -838,8 +852,9 @@ function itemForm(p,mode){
    <label class="f">Basis<select name="basis"><option value="fixed"${p?.basis==="fixed"?" selected":""}>Fixed (tick or override)</option><option value="estimate"${p?.basis==="estimate"?" selected":""}>Estimate (ask for actual)</option></select></label>
    ${mode==="add"?`<label class="f">How often<select name="freq"><option value="monthly">Monthly</option><option value="annual">Yearly</option><option value="sixmonthly">Twice yearly</option><option value="oneoff">One-off</option></select></label><label class="f">Months (yearly / twice yearly)<input name="months" placeholder="e.g. 4,10"></label><label class="f">End month (optional)<input type="month" name="end"></label>`:""}
    ${(mode==="change"||mode==="replace")&&(p?.freq==="annual"||p?.freq==="sixmonthly")?`<label class="f full">Month(s) of the year it is paid (e.g. 10, or 4,10)<input name="months" value="${esc((p.months||[]).join(","))}" placeholder="e.g. 10" required></label>`:""}
-   <label class="f">${showWhen?"From month":"Start month"}<input type="month" name="from" value="${mkDef}" required></label>
-   ${mode==="change"?`<label class="f full" style="flex-direction:row;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-weight:400;"><input type="checkbox" name="fix" style="width:auto;min-height:0;"> It was always like this (fix a mistake in every month, not a change from a month)</label>`:""}
+   ${canMove?`<label class="f">First paid in<input type="month" name="first" value="${head.start}" required></label>`:""}
+   <label class="f">${once?"Month":showWhen?"From month":"Start month"}<input type="month" name="from" value="${mkDef}" required></label>
+   ${mode==="change"&&!once?`<label class="f full" style="flex-direction:row;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-weight:400;"><input type="checkbox" name="fix" style="width:auto;min-height:0;"> It was always like this (fix a mistake in every month, not a change from a month)</label>`:""}
    <label class="f full">Note<input name="note" value="${v("note")}"></label>`}
    <div class="full actions-row" style="margin-top:0;"><button type="button" class="btn ghost sm" data-pcancel>Cancel</button><button class="btn sm" type="submit">${mode==="end"?"End it":mode==="replace"?"Replace":mode==="change"?"Save change":"Add"}</button></div>
   </form>`;
@@ -893,15 +908,17 @@ document.addEventListener("click",async e=>{
 // the version of a regular payment that applies in a given month (later start wins)
 function versionAt(p,mk){return seriesOf(p).filter(x=>(!x.start||x.start<=mk)&&(!x.end||x.end>=mk)).pop()||null;}
 const nextVersion=(p,mk)=>seriesOf(p).find(x=>x.id!==p.id&&x.start&&x.start>mk)||null;
+function carryForward(b,t,changes){seriesOf(t).filter(x=>x.id!==t.id&&x.start>(t.start||"")).forEach(x=>{const u=Object.fromEntries(Object.entries(changes).filter(([k,v])=>k!=="series"&&JSON.stringify(x[k]??"")===JSON.stringify(t[k]??"")));if(Object.keys(u).length)b.update(doc(db,"plan_items",x.id),{...u,updatedAt:serverTimestamp()});});}
 async function changePlan(p,from,changes,asNew){
   // effective-dated change: change the version that applies in "from"; if it started earlier, end it the month before and start a new one
   const t=versionAt(p,from)||p,series=t.series||t.id;
   if(!asNew&&(!t.start||from<=t.start)){ // a From month before the line starts brings its start forward (for example a payment made in advance), provided this is the first version of the series
     const first=t.start&&from<t.start&&!PLAN.some(x=>(x.series||x.id)===series&&x.id!==t.id&&x.start&&x.start<t.start);
-    await updateDoc(doc(db,"plan_items",t.id),{...changes,...(first?{start:from}:{}),updatedAt:serverTimestamp()});return;}
+    const u=writeBatch(db);u.update(doc(db,"plan_items",t.id),{...changes,...(first?{start:from}:{}),updatedAt:serverTimestamp()});if(!asNew)carryForward(u,t,changes);await u.commit();return;}
   const b=writeBatch(db);const{ id,createdAt,updatedAt,...rest}=t;
   b.update(doc(db,"plan_items",t.id),{end:addMonths(from,-1),updatedAt:serverTimestamp()});
   b.set(doc(collection(db,"plan_items")),{...rest,...changes,series:asNew?(changes.series||series):series,start:from,end:t.end&&t.end>=from?t.end:"",createdAt:serverTimestamp()});
+  if(!asNew)carryForward(b,t,changes);
   await b.commit();
 }
 async function undoChange(p,n){ // remove a scheduled change and let the earlier version carry on
@@ -942,11 +959,17 @@ document.addEventListener("submit",async e=>{
     if(mode==="end"){if(p.start&&d.last<p.start){await deleteDoc(doc(db,"plan_items",p.id));setStatus("Cancelled before it started");}else await updateDoc(doc(db,"plan_items",p.id),{end:d.last,updatedAt:serverTimestamp()});}
     else if(mode==="change"){const ch={name:d.name.trim(),amount:parseFloat(d.amount)||0,day,basis:d.basis,note:d.note.trim()};
       if(d.months!==undefined){const ms=[...new Set(d.months.split(/[ ,]+/).map(Number).filter(x=>x>=1&&x<=12))];if(!ms.length)return setStatus("Enter the month(s), e.g. 10",true);ch.months=ms;}
-      if(d.fix){const b=writeBatch(db);seriesOf(p).forEach(x=>{const lk=lockedTo();if(lk&&x.end&&x.end<=mkOf(lk))return;b.update(doc(db,"plan_items",x.id),x.id===p.id?{...ch,updatedAt:serverTimestamp()}:{name:ch.name,day,basis:ch.basis,...(ch.months?{months:ch.months}:{}),updatedAt:serverTimestamp()});});await b.commit();}
-      else await changePlan(p,d.from,ch);}
+      const diff=Object.keys(ch).filter(k=>JSON.stringify(ch[k]??"")!==JSON.stringify((versionAt(p,d.from)||p)[k]??""));
+      const head=seriesOf(p)[0];
+      if(p.freq==="oneoff")await updateDoc(doc(db,"plan_items",p.id),{...ch,start:d.from,end:"",updatedAt:serverTimestamp()});
+      else if(d.first&&d.first!==head.start){const b=writeBatch(db),set=Object.fromEntries(diff.map(k=>[k,ch[k]]));
+        const keep=seriesOf(p).filter(x=>!x.end||x.end>=d.first);
+        seriesOf(p).forEach(x=>{if(!keep.includes(x))b.delete(doc(db,"plan_items",x.id));else b.update(doc(db,"plan_items",x.id),{...set,...(x.id===keep[0].id?{start:d.first}:{}),updatedAt:serverTimestamp()});});await b.commit();}
+      else if(d.fix){const b=writeBatch(db);seriesOf(p).forEach(x=>{const lk=lockedTo();if(lk&&x.end&&x.end<=mkOf(lk))return;b.update(doc(db,"plan_items",x.id),x.id===p.id?{...ch,updatedAt:serverTimestamp()}:{name:ch.name,day,basis:ch.basis,...(ch.months?{months:ch.months}:{}),updatedAt:serverTimestamp()});});await b.commit();}
+      else if(diff.length||d.from<((versionAt(p,d.from)||p).start||""))await changePlan(p,d.from,Object.fromEntries(diff.map(k=>[k,ch[k]])));}
     else if(mode==="replace"){const rc={name:d.name.trim(),amount:parseFloat(d.amount)||0,day,basis:d.basis,note:d.note.trim(),status:"confirmed",replaces:p.name};
       if(d.months!==undefined){const ms=[...new Set(d.months.split(/[ ,]+/).map(Number).filter(x=>x>=1&&x<=12))];if(!ms.length)return setStatus("Enter the month(s), e.g. 10",true);rc.months=ms;}
-      await changePlan(p,d.from,rc,true);}
+      if(p.freq==="oneoff")await updateDoc(doc(db,"plan_items",p.id),{...rc,start:d.from,end:"",updatedAt:serverTimestamp()});else await changePlan(p,d.from,rc,true);}
     else{const months=(d.months||"").split(/[ ,]+/).map(Number).filter(n=>n>=1&&n<=12);if((d.freq==="annual"||d.freq==="sixmonthly")&&!months.length)return setStatus("Enter the month(s), e.g. 4,10",true);
       const ref=doc(collection(db,"plan_items"));await setDoc(ref,{name:d.name.trim(),account:d.account,kind:d.to&&d.kind!=="in"?"transfer":d.kind,to:d.kind==="in"?"":d.to,amount:parseFloat(d.amount)||0,day,basis:d.basis,freq:d.freq,months,start:d.from,end:d.end||"",status:"confirmed",note:d.note.trim(),series:ref.id,createdAt:serverTimestamp()});}
     setStatus("Plan updated");planMode=null;adding=false;planOpen=null;renderPlan();
@@ -1095,10 +1118,11 @@ function forecast(fromOpening){
     const ppIn=k=>ppB.filter(x=>x.pot===k).reduce((s,x)=>s+x.amount,0);
     // budgets still to be spent (monthly pots: what's left this month; annual pots: what's left in the year, spread evenly)
     const fy=fyStart(mk), spentTo=fromOpening?st.date:today;
+    const shut=!fromOpening&&ME[mk]?.status==="closed";
     const bud=v=>{if(v){F.push({name:"Budgets (Day-to-day, Riyaan, Holidays, Exceptionals)",u:"hersh",v:-v.h});F.push({name:"Budgets (Day-to-day, Riyaan, Holidays, Exceptionals)",u:"sonali",v:-v.s});}};
-    ["dayToDay","riyaan"].forEach(k=>{const spent=ppIn(k)+TX.filter(t=>t.monthKey===mk&&t.date<=spentTo).reduce((s,t)=>s+(t.type==="spend"&&t.pot===k?(t.direction==="out"?t.value:-t.value):0),0);
-      const left=Math.max(0,monthBudget(k,mk)-(mk<=mkOf(spentTo)||ppIn(k)?spent:0));hersh-=left*shares[k].hersh;sonali-=left*shares[k].sonali;bud({h:left*shares[k].hersh,s:left*shares[k].sonali});});
-    ["exceptionals","holidays"].forEach(k=>{const key=k+fy;if(fySpent[key]==null)fySpent[key]=TX.filter(t=>fyStart(t.monthKey)===fy&&t.date<=spentTo).reduce((s,t)=>s+(t.type==="spend"&&t.pot===k?(t.direction==="out"?t.value:-t.value):0),0);
+    (shut?[]:["dayToDay","riyaan"]).forEach(k=>{const spent=ppIn(k)+TX.filter(t=>t.monthKey===mk&&t.date<=spentTo).reduce((s,t)=>s+(t.type==="spend"&&t.pot===k?(t.direction==="out"?t.value:-t.value):0),0);
+      const left=Math.min(monthBudget(k,mk),Math.max(0,monthBudget(k,mk)-(mk<=mkOf(spentTo)||ppIn(k)?spent:0)));hersh-=left*shares[k].hersh;sonali-=left*shares[k].sonali;bud({h:left*shares[k].hersh,s:left*shares[k].sonali});});
+    (shut?[]:["exceptionals","holidays"]).forEach(k=>{const key=k+fy;if(fySpent[key]==null)fySpent[key]=TX.filter(t=>fyStart(t.monthKey)===fy&&t.date<=spentTo).reduce((s,t)=>s+(t.type==="spend"&&t.pot===k?(t.direction==="out"?t.value:-t.value):0),0);
       fySpent[key]+=ppIn(k);
       const monthsLeft=(+fy.slice(0,4)+1)*12+3-(+mk.slice(0,4)*12+ +mk.slice(5))+1,left=Math.max(0,annualBudget(k,fy)-fySpent[key]),use=left/monthsLeft;fySpent[key]+=use;hersh-=use*shares[k].hersh;sonali-=use*shares[k].sonali;bud({h:use*shares[k].hersh,s:use*shares[k].sonali});});
     // workplace pensions (gross, paid by employer and salary sacrifice)
